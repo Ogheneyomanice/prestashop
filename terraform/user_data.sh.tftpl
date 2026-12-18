@@ -1,0 +1,161 @@
+#!/bin/bash
+# Runs once at first boot (cloud-init). Log: /var/log/user-data.log
+# Installs PrestaShop directly on this server: Apache + PHP-FPM + PrestaShop,
+# using the official command-line installer against the RDS database.
+#
+# NOTE: this is a Terraform template. Shell variables use plain $VAR (never the
+# curly-brace form), because curly braces are reserved for Terraform.
+set -euxo pipefail
+exec > >(tee -a /var/log/user-data.log) 2>&1
+
+retry() {
+  for i in $(seq 1 10); do
+    "$@" && return 0
+    echo "attempt $i failed: $*"
+    sleep 15
+  done
+  return 1
+}
+
+imds() {
+  TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+  curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"
+}
+
+WEBROOT=/var/www/html
+PHPV="${php_version}"
+
+# 1. Wait until the Elastic IP is attached, so the network stops changing
+#    underneath the package installs below (up to ~5 minutes).
+for i in $(seq 1 60); do
+  [ "$(imds public-ipv4)" = "${public_ip}" ] && break
+  sleep 5
+done
+
+# 2. A t3.micro has 1 GB RAM: add 2 GB swap so the installer is not OOM-killed.
+if [ ! -f /swapfile ]; then
+  fallocate -l 2G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# 3. Web server, PHP and tools
+retry dnf install -y httpd unzip
+for pkg in php$PHPV php$PHPV-cli php$PHPV-fpm php$PHPV-common php$PHPV-mysqlnd php$PHPV-pdo \
+           php$PHPV-gd php$PHPV-intl php$PHPV-mbstring php$PHPV-xml php$PHPV-zip php$PHPV-opcache; do
+  dnf install -y "$pkg" || echo "WARNING: could not install $pkg"
+done
+
+# Fail early, with a clear message, if a module PrestaShop needs is missing.
+MISSING=""
+MODS=$(php -m | tr 'A-Z' 'a-z')
+for mod in curl dom fileinfo gd iconv intl json mbstring openssl pdo pdo_mysql simplexml zip; do
+  grep -qx "$mod" <<< "$MODS" || MISSING="$MISSING $mod"
+done
+if [ -n "$MISSING" ]; then
+  echo "ERROR: missing PHP modules:$MISSING (php version: $(php -v | head -1))"
+  exit 1
+fi
+
+# 4. PHP and Apache settings recommended by PrestaShop
+cat > /etc/php.d/99-prestashop.ini <<'EOF'
+memory_limit = 512M
+upload_max_filesize = 16M
+post_max_size = 32M
+max_execution_time = 300
+max_input_vars = 5000
+allow_url_fopen = On
+allow_url_include = Off
+expose_php = Off
+EOF
+
+cat > /etc/httpd/conf.d/prestashop.conf <<'EOF'
+ServerTokens Prod
+ServerSignature Off
+<Directory /var/www/html>
+    AllowOverride All
+    Require all granted
+</Directory>
+DirectoryIndex index.php index.html
+EOF
+
+# Normally the php-fpm package wires Apache to PHP-FPM. If it did not, do it here.
+if [ ! -f /etc/httpd/conf.d/php.conf ]; then
+  SOCK=$(grep -hE '^listen *=' /etc/php-fpm.d/www.conf | head -1 | sed 's/^listen *= *//')
+  cat > /etc/httpd/conf.d/php-fpm-handler.conf <<EOF
+<FilesMatch \.php$>
+    SetHandler "proxy:unix:$SOCK|fcgi://localhost"
+</FilesMatch>
+EOF
+fi
+
+systemctl enable --now php-fpm
+systemctl enable --now httpd
+
+# 5. Read secrets from SSM Parameter Store using the instance role
+until DB_PASS=$(aws ssm get-parameter --name "${db_password_param}" --with-decryption --query Parameter.Value --output text --region "${region}"); do
+  sleep 10
+done
+until ADMIN_PASS=$(aws ssm get-parameter --name "${admin_password_param}" --with-decryption --query Parameter.Value --output text --region "${region}"); do
+  sleep 10
+done
+
+# 6. Wait for the RDS database to accept connections
+until timeout 5 bash -c "</dev/tcp/${db_host}/3306"; do
+  echo "waiting for database ${db_host}..."
+  sleep 10
+done
+
+# 7. Download PrestaShop and unpack it into the web root
+cd /tmp
+retry curl -fsSL -o prestashop-download.zip "${ps_download_url}"
+rm -rf /tmp/ps && mkdir /tmp/ps
+unzip -q prestashop-download.zip -d /tmp/ps
+if [ -f /tmp/ps/prestashop.zip ]; then
+  # Classic layout: an outer zip that contains the real archive
+  unzip -q /tmp/ps/prestashop.zip -d $WEBROOT
+else
+  cp -a /tmp/ps/. $WEBROOT/
+fi
+test -f $WEBROOT/install/index_cli.php || { echo "ERROR: installer not found in the download"; ls -la $WEBROOT; exit 1; }
+
+chown -R apache:apache $WEBROOT
+find $WEBROOT -type d -exec chmod 755 {} +
+find $WEBROOT -type f -exec chmod 644 {} +
+
+# 8. Run the official command-line installer against RDS
+cd $WEBROOT/install
+runuser -u apache -- php -d memory_limit=512M index_cli.php \
+  --domain="${public_dns}" \
+  --db_server="${db_host}" \
+  --db_name="${db_name}" \
+  --db_user="${db_user}" \
+  --db_password="$DB_PASS" \
+  --db_clear=1 \
+  --prefix=ps_ \
+  --name='${shop_name}' \
+  --country=${shop_country} \
+  --language=en \
+  --firstname=Shop \
+  --lastname=Admin \
+  --email="${admin_email}" \
+  --password="$ADMIN_PASS" \
+  --newsletter=0 \
+  --send_email=0 \
+  --ssl=0
+cd $WEBROOT
+
+# 9. Hardening: remove the installer and move the back office to a custom path
+rm -rf $WEBROOT/install
+if [ -d $WEBROOT/admin ]; then
+  mv $WEBROOT/admin $WEBROOT/${admin_folder}
+fi
+chown -R apache:apache $WEBROOT
+
+systemctl restart php-fpm httpd
+
+echo "HTTP check:"
+curl -sI http://localhost/ | head -1
+echo "user-data complete: shop should be live at http://${public_dns}"

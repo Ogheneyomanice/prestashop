@@ -1,0 +1,4 @@
+# Copy to backend.hcl (git-ignored) and fill in the bootstrap output values.
+# Then:  terraform init -backend-config=backend.hcl
+bucket = "prestashop-tfstate-123456789012"
+region = "eu-west-1"

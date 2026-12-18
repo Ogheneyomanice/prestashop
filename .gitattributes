@@ -1,0 +1,8 @@
+# Always use Unix (LF) line endings, even when edited or checked out on Windows.
+# A CRLF in the boot script would break it on the Linux server.
+* text=auto eol=lf
+*.tftpl text eol=lf
+*.sh text eol=lf
+*.tf text eol=lf
+*.yml text eol=lf
+*.png binary
