@@ -1,5 +1,6 @@
-# Non-secret settings. Safe to commit (no passwords here: they are generated).
 region  = "eu-west-1"
 project = "prestashop"
 
-admin_email = "admin@example.com" # change to an email you control
+admin_email = "gberevbienice@gmail.com"
+
+ps_download_url = "https://assets.prestashop3.com/dst/edition/corporate/9.2.2-7.0/prestashop_edition_basic_version_9.2.2-7.0.zip"
