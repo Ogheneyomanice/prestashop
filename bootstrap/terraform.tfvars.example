@@ -1,8 +1,8 @@
 # Copy to terraform.tfvars and fill in your own values.
 region      = "eu-west-1"
 project     = "prestashop"
-github_org  = "YOUR-GITHUB-USERNAME"
-github_repo = "prestashop-aws"
+github_org  = "Ogheneyomanice"
+github_repo = "prestashop"
 
 # Set to false if your account already has the GitHub OIDC provider.
 create_oidc_provider = true
